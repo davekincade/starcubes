@@ -1,0 +1,66 @@
+# StarCubes — local tournament environment
+#
+# Runs the game server + Kelly + Dwight agents.
+# Usage:
+#   docker compose up --build
+#
+# Then open http://localhost:8090 in your browser (access code: letmein)
+#
+# To add your own agent, see agents/kelly/README.md
+
+services:
+  # -------------------------------------------------------------------------
+  # Game server — orchestrates matches and serves the web UI
+  # -------------------------------------------------------------------------
+  server:
+    build:
+      context: starcubes
+      dockerfile: Dockerfile
+    ports:
+      - "8090:8090"
+    environment:
+      # Access code for the tournament web UI (change this!)
+      STARCUBES_ACCESS_CODE: ${STARCUBES_ACCESS_CODE:-letmein}
+      # Admin code for running matches via /admin (leave blank to disable admin)
+      STARCUBES_ADMIN_CODE: ${STARCUBES_ADMIN_CODE:-}
+      # Secret key for session cookies (change this in production!)
+      STARCUBES_SECRET_KEY: ${STARCUBES_SECRET_KEY:-starcubes-dev-secret}
+      STARCUBES_TIMEZONE: ${STARCUBES_TIMEZONE:-UTC}
+    volumes:
+      # Persist the database and replay files across restarts
+      - starcubes_data:/app/data
+      - starcubes_viz:/app/viz
+    networks:
+      - starcubes
+
+  # -------------------------------------------------------------------------
+  # Kelly agent — heuristic scout/track/engage strategy (no LLM required)
+  # -------------------------------------------------------------------------
+  kelly:
+    build:
+      context: agents/kelly
+      dockerfile: Dockerfile
+    ports:
+      - "8081:8080"
+    networks:
+      - starcubes
+
+  # -------------------------------------------------------------------------
+  # Dwight agent — heuristic scout/track/engage strategy (no LLM required)
+  # -------------------------------------------------------------------------
+  dwight:
+    build:
+      context: agents/dwight
+      dockerfile: Dockerfile
+    ports:
+      - "8082:8080"
+    networks:
+      - starcubes
+
+networks:
+  starcubes:
+    driver: bridge
+
+volumes:
+  starcubes_data:
+  starcubes_viz:

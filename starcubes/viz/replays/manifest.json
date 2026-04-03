@@ -1,0 +1,17 @@
+[
+  {
+    "file": "practice_dwight_vs_kelly_seed42.json",
+    "label": "Dwight vs Kelly (seed 42)",
+    "frames": 38
+  },
+  {
+    "file": "practice_dwight_vs_ryan_seed42.json",
+    "label": "Dwight vs Ryan (seed 42) \u2014 Dwight wins",
+    "frames": 64
+  },
+  {
+    "file": "practice_kelly_vs_ryan_seed42.json",
+    "label": "Kelly vs Ryan (seed 42) \u2014 Kelly wins",
+    "frames": 100
+  }
+]

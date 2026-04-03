@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>StarCubes — Replay Viewer</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #0a0a1a; color: #ddd; font-family: 'Courier New', monospace; overflow: hidden; }
+#container { display: flex; height: 100vh; }
+#viewport { flex: 1; position: relative; }
+canvas { display: block; }
+#sidebar { width: 360px; background: #111; border-left: 1px solid #333; display: flex; flex-direction: column; }
+#info { padding: 12px; border-bottom: 1px solid #333; }
+#info h2 { color: #7af; font-size: 14px; margin-bottom: 6px; }
+#info .stat { font-size: 13px; margin: 2px 0; }
+.p0-color { color: #4af; }
+.p1-color { color: #f64; }
+#thoughts { flex: 1; overflow-y: auto; padding: 12px; font-size: 12px; line-height: 1.5; }
+#thoughts .thought { margin-bottom: 10px; padding: 8px; border-radius: 4px; }
+#thoughts .thought.p0 { background: rgba(68,170,255,0.1); border-left: 3px solid #4af; }
+#thoughts .thought.p1 { background: rgba(255,100,68,0.1); border-left: 3px solid #f64; }
+#thoughts .thought .label { font-weight: bold; font-size: 11px; margin-bottom: 3px; }
+#controls { padding: 12px; background: #0d0d1a; border-top: 1px solid #333; }
+#controls input[type=range] { width: 100%; margin: 6px 0; accent-color: #7af; }
+#controls .buttons { display: flex; gap: 8px; margin-top: 6px; }
+#controls button { background: #222; color: #aaa; border: 1px solid #444; padding: 4px 12px; border-radius: 3px; cursor: pointer; font-family: inherit; }
+#controls button:hover { background: #333; color: #fff; }
+#controls button.active { background: #335; color: #7af; border-color: #7af; }
+#turn-label { font-size: 18px; text-align: center; color: #7af; }
+#load-area { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); text-align: center; z-index: 10; }
+#load-area.hidden { display: none; }
+#load-area button { font-size: 16px; padding: 12px 24px; background: #224; color: #7af; border: 2px solid #7af; border-radius: 6px; cursor: pointer; font-family: inherit; }
+#load-area button:hover { background: #335; }
+#result-banner { display: none; position: absolute; top: 20px; left: 50%; transform: translateX(-50%); padding: 8px 20px; border-radius: 4px; font-size: 16px; font-weight: bold; z-index: 5; }
+</style>
+</head>
+<body>
+<div id="container">
+  <div id="viewport">
+    <div id="load-area">
+      <div id="replay-list"></div>
+      <button onclick="document.getElementById('file-input').click()" style="font-size: 13px; padding: 8px 16px; background: #1a1a2e; color: #666; border: 1px solid #333; border-radius: 4px; cursor: pointer; font-family: inherit; margin-top: 12px;">Or load from file…</button>
+      <input type="file" id="file-input" accept=".json" style="display:none">
+    </div>
+    <div id="result-banner"></div>
+  </div>
+  <div id="sidebar">
+    <div id="info">
+      <h2>StarCubes</h2>
+      <div class="stat" id="stat-turn">Turn: —</div>
+      <div class="stat"><span class="p0-color">● <span id="label-p0">Player 1</span></span>: <span id="stat-p0">—</span></div>
+      <div class="stat"><span class="p1-color">● <span id="label-p1">Player 2</span></span>: <span id="stat-p1">—</span></div>
+      <div class="stat" id="stat-resources">Resources: —</div>
+    </div>
+    <div id="thoughts"></div>
+    <div id="controls">
+      <div id="turn-label">—</div>
+      <input type="range" id="slider" min="0" max="0" value="0">
+      <div class="buttons">
+        <button id="btn-prev" onclick="step(-1)">◀</button>
+        <button id="btn-play" onclick="togglePlay()">▶ Play</button>
+        <button id="btn-next" onclick="step(1)">▶</button>
+        <button id="btn-speed" onclick="cycleSpeed()">1×</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.164.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.164.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+let replay = null;
+let currentFrame = 0;
+let playing = false;
+let playInterval = null;
+let speed = 1;
+const speeds = [0.5, 1, 2, 4, 8];
+let speedIdx = 1;
+
+// Three.js setup
+const viewport = document.getElementById('viewport');
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0a0a1a);
+scene.fog = new THREE.FogExp2(0x0a0a1a, 0.008);
+
+const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 200);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+viewport.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.1;
+
+// Lighting
+scene.add(new THREE.AmbientLight(0x404060, 0.6));
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+dirLight.position.set(20, 30, 20);
+scene.add(dirLight);
+
+// Materials
+const matP0 = new THREE.MeshPhongMaterial({ color: 0x4488ff, transparent: true, opacity: 0.9 });
+const matP1 = new THREE.MeshPhongMaterial({ color: 0xff6644, transparent: true, opacity: 0.9 });
+const matHazard = new THREE.MeshPhongMaterial({ color: 0x444444, transparent: true, opacity: 0.3 });
+const matResource = new THREE.MeshPhongMaterial({ color: 0x44ff88, emissive: 0x22aa44, transparent: true, opacity: 0.8 });
+const matGhost = new THREE.MeshPhongMaterial({ color: 0xff4444, emissive: 0xff2222, transparent: true, opacity: 0.7 });
+
+// Wake materials by player — transparent, fading with age
+const wakeMatP0 = [
+  new THREE.MeshPhongMaterial({ color: 0x6699cc, transparent: true, opacity: 0.4 }),
+  new THREE.MeshPhongMaterial({ color: 0x6699cc, transparent: true, opacity: 0.25 }),
+  new THREE.MeshPhongMaterial({ color: 0x6699cc, transparent: true, opacity: 0.1 }),
+];
+const wakeMatP1 = [
+  new THREE.MeshPhongMaterial({ color: 0xcc8844, transparent: true, opacity: 0.4 }),
+  new THREE.MeshPhongMaterial({ color: 0xcc8844, transparent: true, opacity: 0.25 }),
+  new THREE.MeshPhongMaterial({ color: 0xcc8844, transparent: true, opacity: 0.1 }),
+];
+
+const cubeGeo = new THREE.BoxGeometry(0.8, 0.8, 0.8);
+const wakeGeo = new THREE.BoxGeometry(0.4, 0.4, 0.4);
+const sphereGeo = new THREE.SphereGeometry(0.3, 8, 8);
+
+// Object pools
+let cubeObjects = [];
+let hazardObjects = [];
+let resourceObjects = [];
+let explosionObjects = [];
+let wakeObjects = [];
+let gridHelper = null;
+
+function clearScene() {
+  cubeObjects.forEach(o => scene.remove(o));
+  hazardObjects.forEach(o => scene.remove(o));
+  resourceObjects.forEach(o => scene.remove(o));
+  explosionObjects.forEach(o => scene.remove(o));
+  wakeObjects.forEach(o => scene.remove(o));
+  if (gridHelper) scene.remove(gridHelper);
+  cubeObjects = [];
+  hazardObjects = [];
+  resourceObjects = [];
+  explosionObjects = [];
+  wakeObjects = [];
+}
+
+function setupGrid(size) {
+  clearScene();
+  const [sx, sy, sz] = size;
+  const offset = [sx/2, sy/2, sz/2];
+
+  // Grid wireframe
+  const gridMat = new THREE.LineBasicMaterial({ color: 0x1a1a3a, transparent: true, opacity: 0.3 });
+  const edges = new THREE.EdgesGeometry(new THREE.BoxGeometry(sx, sy, sz));
+  gridHelper = new THREE.LineSegments(edges, gridMat);
+  gridHelper.position.set(sx/2 - 0.5, sy/2 - 0.5, sz/2 - 0.5);
+  scene.add(gridHelper);
+
+  // Camera: look along the body diagonal of the cube so both player corners
+  // (0,0,0 and max,max,max) appear at equal distances — one bottom-left, one top-right.
+  // Position camera perpendicular to the diagonal, facing the cube's "front face"
+  // from a 45° rotated perspective.
+  const cx = (sx - 1) / 2, cy = (sy - 1) / 2, cz = (sz - 1) / 2;
+  const maxDim = Math.max(sx, sy, sz);
+  const dist = maxDim * 1.6;
+  // Look from front-on along Z, but offset equally in X so the diagonal
+  // runs from bottom-left to top-right on screen
+  camera.position.set(cx + dist * 0.05, cy, cz + dist);
+  controls.target.set(cx, cy, cz);
+  camera.up.set(0, 1, 0);
+  controls.update();
+}
+
+function renderFrame(idx) {
+  if (!replay) return;
+  const frame = replay.frames[idx];
+  if (!frame) return;
+  currentFrame = idx;
+
+  // Clear dynamic objects
+  cubeObjects.forEach(o => scene.remove(o));
+  resourceObjects.forEach(o => scene.remove(o));
+  explosionObjects.forEach(o => scene.remove(o));
+  wakeObjects.forEach(o => scene.remove(o));
+  cubeObjects = [];
+  resourceObjects = [];
+  explosionObjects = [];
+  wakeObjects = [];
+
+  // Render hazards (only once, but re-render for simplicity)
+  hazardObjects.forEach(o => scene.remove(o));
+  hazardObjects = [];
+  if (frame.hazards) {
+    for (const h of frame.hazards) {
+      const mesh = new THREE.Mesh(cubeGeo, matHazard);
+      mesh.position.set(h[0], h[1], h[2]);
+      scene.add(mesh);
+      hazardObjects.push(mesh);
+    }
+  }
+
+  // P0 cubes
+  const p0Alive = (frame.p0_cubes || []).filter(c => c.alive !== false);
+  const p1Alive = (frame.p1_cubes || []).filter(c => c.alive !== false);
+
+  for (const c of p0Alive) {
+    const mesh = new THREE.Mesh(cubeGeo, matP0);
+    mesh.position.set(...c.position);
+    scene.add(mesh);
+    cubeObjects.push(mesh);
+  }
+
+  for (const c of p1Alive) {
+    const mesh = new THREE.Mesh(cubeGeo, matP1);
+    mesh.position.set(...c.position);
+    scene.add(mesh);
+    cubeObjects.push(mesh);
+  }
+
+  // Resources
+  if (frame.resources) {
+    for (const r of frame.resources) {
+      const mesh = new THREE.Mesh(sphereGeo, matResource);
+      mesh.position.set(r[0], r[1], r[2]);
+      scene.add(mesh);
+      resourceObjects.push(mesh);
+    }
+  }
+
+  // Explosions (from events)
+  if (frame.events) {
+    for (const ev of frame.events) {
+      if ((ev.type === 'cube_destroyed' || ev.type === 'enemy_destroyed') && ev.position) {
+        const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.6, 8, 8), matGhost);
+        mesh.position.set(...ev.position);
+        scene.add(mesh);
+        explosionObjects.push(mesh);
+      }
+    }
+  }
+
+  // Wakes
+  if (frame.wakes) {
+    for (const w of frame.wakes) {
+      const age = Math.min(w.age, 2);
+      const mat = w.player === 0 ? wakeMatP0[age] : wakeMatP1[age];
+      const mesh = new THREE.Mesh(wakeGeo, mat);
+      mesh.position.set(...w.position);
+      scene.add(mesh);
+      wakeObjects.push(mesh);
+    }
+  }
+
+  // Update UI
+  const score = frame.score || {};
+  document.getElementById('stat-turn').textContent = `Turn: ${frame.turn} / ${replay.frames.length}`;
+  document.getElementById('stat-p0').textContent = `${score.p0_cubes ?? p0Alive.length} cubes`;
+  document.getElementById('stat-p1').textContent = `${score.p1_cubes ?? p1Alive.length} cubes`;
+  document.getElementById('stat-resources').textContent = `Resources: ${(frame.resources || []).length} visible`;
+  document.getElementById('turn-label').textContent = `Turn ${frame.turn}`;
+  document.getElementById('slider').value = idx;
+
+  // Thoughts
+  const thoughtsEl = document.getElementById('thoughts');
+  let html = '';
+  const p0label = replay.metadata?.p0_name || 'Player 1';
+  const p1label = replay.metadata?.p1_name || 'Player 2';
+  if (frame.p0_thoughts) {
+    html += `<div class="thought p0"><div class="label p0-color">${escapeHtml(p0label)}</div>${escapeHtml(frame.p0_thoughts)}</div>`;
+  }
+  if (frame.p1_thoughts) {
+    html += `<div class="thought p1"><div class="label p1-color">${escapeHtml(p1label)}</div>${escapeHtml(frame.p1_thoughts)}</div>`;
+  }
+  if (frame.events && frame.events.length > 0) {
+    const destroyed = frame.events.filter(e => e.type === 'cube_destroyed').length;
+    const spawned = frame.events.filter(e => e.type === 'cube_spawned').length;
+    if (destroyed || spawned) {
+      html += `<div class="thought" style="background:rgba(255,255,100,0.05);border-left:3px solid #aa8"><div class="label" style="color:#aa8">Events</div>`;
+      if (destroyed) html += `💥 ${destroyed} cube(s) destroyed<br>`;
+      if (spawned) html += `✨ ${spawned} cube(s) spawned`;
+      html += `</div>`;
+    }
+  }
+  thoughtsEl.innerHTML = html;
+  thoughtsEl.scrollTop = thoughtsEl.scrollHeight;
+
+  // Show result banner on last frame
+  const banner = document.getElementById('result-banner');
+  if (idx === replay.frames.length - 1 && replay.metadata) {
+    const m = replay.metadata;
+    const winnerName = m.winner === 0 ? (m.p0_name || 'Player 1') : (m.p1_name || 'Player 2');
+    if (m.winner !== undefined && m.winner !== null) {
+      banner.style.display = 'block';
+      banner.style.background = m.winner === 0 ? '#224' : '#422';
+      banner.style.color = m.winner === 0 ? '#4af' : '#f64';
+      banner.textContent = `${winnerName} wins! (${m.win_reason}, turn ${m.final_turn})`;
+    } else {
+      banner.style.display = 'block';
+      banner.style.background = '#333';
+      banner.textContent = `Draw (${m.win_reason})`;
+    }
+  } else {
+    banner.style.display = 'none';
+  }
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function loadReplay(data) {
+  replay = data;
+  const size = data.metadata?.grid_size || [32,32,32];
+  setupGrid(size);
+
+  // Set player names from metadata
+  const p0name = data.metadata?.p0_name || 'Player 1';
+  const p1name = data.metadata?.p1_name || 'Player 2';
+  document.getElementById('label-p0').textContent = p0name;
+  document.getElementById('label-p1').textContent = p1name;
+  document.title = `StarCubes — ${p0name} vs ${p1name}`;
+
+  document.getElementById('slider').max = data.frames.length - 1;
+  document.getElementById('load-area').classList.add('hidden');
+
+  renderFrame(0);
+}
+
+// Controls
+window.step = function(dir) {
+  if (!replay) return;
+  const next = Math.max(0, Math.min(replay.frames.length - 1, currentFrame + dir));
+  renderFrame(next);
+};
+
+window.togglePlay = function() {
+  playing = !playing;
+  document.getElementById('btn-play').textContent = playing ? '⏸ Pause' : '▶ Play';
+  document.getElementById('btn-play').classList.toggle('active', playing);
+  if (playing) {
+    playInterval = setInterval(() => {
+      if (currentFrame >= replay.frames.length - 1) {
+        playing = false;
+        document.getElementById('btn-play').textContent = '▶ Play';
+        document.getElementById('btn-play').classList.remove('active');
+        clearInterval(playInterval);
+        return;
+      }
+      step(1);
+    }, 500 / speed);
+  } else {
+    clearInterval(playInterval);
+  }
+};
+
+window.cycleSpeed = function() {
+  speedIdx = (speedIdx + 1) % speeds.length;
+  speed = speeds[speedIdx];
+  document.getElementById('btn-speed').textContent = `${speed}×`;
+  if (playing) {
+    clearInterval(playInterval);
+    playInterval = setInterval(() => step(1), 500 / speed);
+  }
+};
+
+document.getElementById('slider').addEventListener('input', e => {
+  renderFrame(parseInt(e.target.value));
+});
+
+// File loading
+document.getElementById('file-input').addEventListener('change', e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = ev => loadReplay(JSON.parse(ev.target.result));
+  reader.readAsText(file);
+});
+
+// Drag & drop
+viewport.addEventListener('dragover', e => { e.preventDefault(); });
+viewport.addEventListener('drop', e => {
+  e.preventDefault();
+  const file = e.dataTransfer.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = ev => loadReplay(JSON.parse(ev.target.result));
+  reader.readAsText(file);
+});
+
+// Resize
+function onResize() {
+  const w = viewport.clientWidth;
+  const h = viewport.clientHeight;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+}
+window.addEventListener('resize', onResize);
+
+// Animate
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+
+  // Pulse resources
+  const t = Date.now() * 0.003;
+  resourceObjects.forEach((m, i) => {
+    m.scale.setScalar(0.8 + 0.3 * Math.sin(t + i));
+  });
+
+  // Fade explosions
+  explosionObjects.forEach(m => {
+    m.material.opacity *= 0.95;
+    m.scale.multiplyScalar(1.02);
+  });
+
+  renderer.render(scene, camera);
+}
+
+onResize();
+animate();
+
+// Build replay list from manifest
+async function buildReplayList() {
+  const listEl = document.getElementById('replay-list');
+  try {
+    const resp = await fetch('replays/manifest.json');
+    if (!resp.ok) throw new Error('No manifest');
+    const manifest = await resp.json();
+    listEl.innerHTML = '<h3 style="color:#7af;margin-bottom:12px;font-size:16px">StarCubes — Select Replay</h3>';
+    for (const entry of manifest) {
+      const btn = document.createElement('button');
+      btn.textContent = entry.label + (entry.frames ? ` (${entry.frames} turns)` : '');
+      btn.style.cssText = 'display:block;width:320px;margin:4px auto;padding:8px 14px;background:#1a1a2e;color:#7af;border:1px solid #335;border-radius:4px;cursor:pointer;font-family:inherit;font-size:13px;text-align:left;';
+      btn.onmouseover = () => btn.style.background = '#252540';
+      btn.onmouseout = () => btn.style.background = '#1a1a2e';
+      btn.onclick = async () => {
+        const data = await fetch('replays/' + entry.file).then(r => r.json());
+        loadReplay(data);
+      };
+      listEl.appendChild(btn);
+    }
+  } catch (e) {
+    // No manifest found
+  }
+}
+buildReplayList();
+
+// Auto-load if URL param
+const params = new URLSearchParams(location.search);
+if (params.get('replay')) {
+  fetch(params.get('replay'))
+    .then(r => r.json())
+    .then(loadReplay)
+    .catch(e => console.error('Failed to load replay:', e));
+}
+</script>
+</body>
+</html>
