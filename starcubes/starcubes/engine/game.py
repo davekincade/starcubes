@@ -9,7 +9,7 @@ from enum import Enum
 from typing import Dict, List, Optional, Set, Tuple
 
 from .grid import Grid, Pos
-from .scanner import detect_enemies, detect_hazards
+from .scanner import detect_enemies, detect_hazards, scan_radius
 from .ships import compute_ship_sizes
 
 
@@ -18,6 +18,7 @@ class MoveResult(str, Enum):
     BLOCKED = "blocked"
     HELD = "held"
     FRIENDLY_COLLISION = "friendly_collision"
+    SLOWED = "slowed"  # movement penalty — cube was forced to hold due to low credits
 
 
 DIRECTIONS: Dict[str, Tuple[int, int, int]] = {
@@ -39,6 +40,7 @@ class Cube:
     player: int  # 0 or 1
     last_move_result: MoveResult = MoveResult.HELD
     alive: bool = True
+    move_credits: float = 1.0  # movement credit accumulator for large-ship penalty
 
 
 @dataclass
@@ -150,6 +152,31 @@ def resolve_turn(
     state.events.clear()
     events: List[Event] = []
 
+    # ── Step 1: Compute ship sizes BEFORE any moves ──────────────────────────
+    p0_positions_before = state.player_positions(0)
+    p1_positions_before = state.player_positions(1)
+    p0_ship_sizes_before = compute_ship_sizes(p0_positions_before)
+    p1_ship_sizes_before = compute_ship_sizes(p1_positions_before)
+
+    # Build cube_id → ship_size_at_turn_start mapping (for combat resolution)
+    cube_ship_size_before: Dict[str, int] = {}
+    for cid, cube in state.cubes.items():
+        if not cube.alive:
+            continue
+        if cube.player == 0:
+            cube_ship_size_before[cid] = p0_ship_sizes_before.get(cube.position, 1)
+        else:
+            cube_ship_size_before[cid] = p1_ship_sizes_before.get(cube.position, 1)
+
+    # ── Step 2: Update movement credits BEFORE processing moves ──────────────
+    for cid, cube in state.cubes.items():
+        if not cube.alive:
+            continue
+        ship_sz = cube_ship_size_before[cid]
+        credit_gain = min(1.0, 5.0 / ship_sz)
+        cube.move_credits = min(1.0, cube.move_credits + credit_gain)
+
+    # ── Step 3: Collect intended moves ───────────────────────────────────────
     all_moves: Dict[str, str] = {}
     for cid, cube in state.cubes.items():
         if not cube.alive:
@@ -159,6 +186,13 @@ def resolve_turn(
         else:
             all_moves[cid] = p1_moves.get(cid, "hold")
 
+    # ── Step 4: Apply movement penalty — force slow cubes to hold ────────────
+    for cid, direction in all_moves.items():
+        cube = state.cubes[cid]
+        if direction != "hold" and cube.move_credits < 1.0:
+            all_moves[cid] = "hold"
+            cube.last_move_result = MoveResult.SLOWED
+
     # Compute intended destinations
     intended: Dict[str, Pos] = {}
     for cid, direction in all_moves.items():
@@ -167,12 +201,14 @@ def resolve_turn(
         dest = (cube.position[0] + delta[0], cube.position[1] + delta[1], cube.position[2] + delta[2])
         intended[cid] = dest
 
-    # Check blocked moves (out of bounds or hazard)
+    # ── Step 5: Check blocked moves (out of bounds or hazard) ────────────────
     for cid in list(intended.keys()):
         cube = state.cubes[cid]
         dest = intended[cid]
         if all_moves[cid] == "hold":
-            cube.last_move_result = MoveResult.HELD
+            # Only set HELD if not already marked SLOWED
+            if cube.last_move_result != MoveResult.SLOWED:
+                cube.last_move_result = MoveResult.HELD
             intended[cid] = cube.position
         elif not state.grid.is_passable(dest):
             cube.last_move_result = MoveResult.BLOCKED
@@ -180,8 +216,8 @@ def resolve_turn(
         else:
             cube.last_move_result = MoveResult.MOVED
 
-    # Detect friendly collisions: two friendly cubes targeting the same cell
-    # Group by (player, destination)
+    # ── Step 6: Detect friendly collisions ───────────────────────────────────
+    # Two friendly cubes targeting the same cell → both stay
     dest_groups: Dict[Tuple[int, Pos], List[str]] = {}
     for cid, dest in intended.items():
         cube = state.cubes[cid]
@@ -190,27 +226,29 @@ def resolve_turn(
 
     for (player, dest), cids in dest_groups.items():
         if len(cids) > 1:
-            # All cubes in this group stay put
             for cid in cids:
                 cube = state.cubes[cid]
-                # Only bounce if they were actually trying to move there
-                # (not already sitting there)
                 if intended[cid] != cube.position:
                     cube.last_move_result = MoveResult.FRIENDLY_COLLISION
                     intended[cid] = cube.position
 
-    # Deposit wakes at current positions for cubes that are moving
+    # ── Step 7: Deposit wakes before moving ──────────────────────────────────
     for cid, dest in intended.items():
         cube = state.cubes[cid]
         if cube.alive and dest != cube.position:
             state.grid.deposit_wake(cube.position, cube.player, state.turn)
 
-    # Apply moves (cubes vacate before arriving — no swap collisions)
+    # ── Step 8: Apply moves ──────────────────────────────────────────────────
     for cid, dest in intended.items():
-        if state.cubes[cid].alive:
-            state.cubes[cid].position = dest
+        cube = state.cubes[cid]
+        if cube.alive:
+            if dest != cube.position:
+                # Deduct movement credit only for actual moves
+                cube.move_credits -= 1.0
+            cube.position = dest
 
-    # Detect enemy collisions: friendly and enemy cube on same cell -> both destroyed
+    # ── Step 9: Resolve enemy collisions (asymmetric combat) ─────────────────
+    # Larger ship's cube survives; equal ships = mutual destruction
     position_map: Dict[Pos, List[str]] = {}
     for cid, cube in state.cubes.items():
         if cube.alive:
@@ -218,21 +256,54 @@ def resolve_turn(
 
     for pos, cids in position_map.items():
         players_present = {state.cubes[cid].player for cid in cids}
-        if len(players_present) > 1:
-            # Mutual annihilation for all cubes at this position
-            for cid in cids:
-                cube = state.cubes[cid]
+        if len(players_present) <= 1:
+            continue  # no enemy collision
+
+        # Group by player
+        by_player: Dict[int, List[str]] = {}
+        for cid in cids:
+            p = state.cubes[cid].player
+            by_player.setdefault(p, []).append(cid)
+
+        # Determine the largest ship size among all cubes here
+        max_size = max(cube_ship_size_before.get(cid, 1) for cid in cids)
+
+        # Mark survivors: only cubes from the largest ship AND no tie with another player
+        # Count how many distinct players have a cube with max_size
+        players_at_max = {
+            state.cubes[cid].player
+            for cid in cids
+            if cube_ship_size_before.get(cid, 1) == max_size
+        }
+
+        for cid in cids:
+            cube = state.cubes[cid]
+            cube_size = cube_ship_size_before.get(cid, 1)
+            opponent_max = max(
+                (cube_ship_size_before.get(oid, 1) for oid in cids if state.cubes[oid].player != cube.player),
+                default=0,
+            )
+            if cube_size > opponent_max:
+                # This cube wins — record combat_win event, do NOT destroy
+                events.append(Event(
+                    type="combat_win",
+                    cube_id=cid,
+                    position=pos,
+                    player=cube.player,
+                ))
+            else:
+                # This cube loses or ties — destroy it
                 cube.alive = False
                 enemy_player = 1 - cube.player
                 state.cubes_destroyed[enemy_player] += 1
                 events.append(Event(
-                    type="cube_destroyed" if cube.player == 0 else "cube_destroyed",
+                    type="cube_destroyed",
                     cube_id=cid,
                     position=pos,
                     player=cube.player,
                 ))
 
-    # Resource collection: if a live cube moves onto a resource, collect it
+    # ── Step 10: Resource collection ─────────────────────────────────────────
     new_cubes: List[Cube] = []
     for cid, cube in list(state.cubes.items()):
         if not cube.alive:
@@ -330,19 +401,23 @@ def build_turn_payload(state: GameState, player: int) -> dict:
     own_ship_sizes = compute_ship_sizes(own_positions)
     enemy_ship_sizes = compute_ship_sizes(enemy_positions)
 
-    detected = detect_enemies(own_positions, own_ship_sizes, enemy_positions, enemy_ship_sizes)
-    detected_haz = detect_hazards(own_positions, own_ship_sizes, state.grid.hazards)
+    # Compute scan radii (sublinear) separately from ship sizes (signature stays linear)
+    own_scan_radii = {pos: scan_radius(size) for pos, size in own_ship_sizes.items()}
+    # enemy_ship_sizes used as-is for signature radius (linear)
+
+    detected = detect_enemies(own_positions, own_scan_radii, enemy_positions, enemy_ship_sizes)
+    detected_haz = detect_hazards(own_positions, own_scan_radii, state.grid.hazards)
 
     # Visible resources: union of resources visible from any own cube
     visible_res: set[Pos] = set()
     for pos in own_positions:
         visible_res.update(state.grid.visible_resources(pos))
 
-    # Detected wakes: gather enemy wakes visible from any own cube's scan radius
+    # Detected wakes: use scan_radius (not raw ship_size) for wake visibility
     seen_wakes: dict[tuple, dict] = {}  # keyed by position to deduplicate
     for pos in own_positions:
-        scan_radius = own_ship_sizes.get(pos, 1)
-        for w in state.grid.get_visible_wakes(pos, scan_radius, state.turn, exclude_player=player):
+        sr = own_scan_radii.get(pos, 1)
+        for w in state.grid.get_visible_wakes(pos, sr, state.turn, exclude_player=player):
             wake_key = tuple(w["position"])
             if wake_key not in seen_wakes or w["age"] < seen_wakes[wake_key]["age"]:
                 seen_wakes[wake_key] = {"position": w["position"], "age": w["age"]}
@@ -361,13 +436,11 @@ def build_turn_payload(state: GameState, player: int) -> dict:
         elif ev.type == "cube_destroyed" and ev.player == (1 - player):
             # Report enemy destruction without cube_id
             player_events.append({"type": "enemy_destroyed", "position": list(ev.position) if ev.position else None})
+        elif ev.type == "combat_win" and ev.player == (1 - player):
+            # Enemy won a fight — omit from player's view (they only see enemy_destroyed)
+            pass
 
     p_cubes_remaining = state.player_cube_count(player)
-    enemy_destroyed = state.cubes_destroyed[player]
-    cubes_lost = state.starting_cube_count - p_cubes_remaining + (
-        sum(1 for c in state.cubes.values() if c.player == player and not c.alive)
-        - (state.starting_cube_count - p_cubes_remaining)
-    )
 
     return {
         "game_id": state.game_id,
@@ -377,6 +450,7 @@ def build_turn_payload(state: GameState, player: int) -> dict:
                 "cube_id": c.cube_id,
                 "position": list(c.position),
                 "ship_size": own_ship_sizes.get(c.position, 1),
+                "scan_radius": own_scan_radii.get(c.position, 1),
                 "last_move_result": c.last_move_result.value,
             }
             for c in cubes.values()
@@ -387,7 +461,7 @@ def build_turn_payload(state: GameState, player: int) -> dict:
         "resources": [list(p) for p in visible_res],
         "score": {
             "your_cubes_remaining": p_cubes_remaining,
-            "enemy_cubes_destroyed": enemy_destroyed,
+            "enemy_cubes_destroyed": state.cubes_destroyed[player],
             "your_cubes_lost": state.starting_cube_count - p_cubes_remaining,
         },
         "events": player_events,
