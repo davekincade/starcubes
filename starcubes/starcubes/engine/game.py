@@ -120,21 +120,52 @@ def create_game(
 
 
 def _place_cluster(grid: Grid, center: Pos, count: int, exclude: Set[Pos]) -> list[Pos]:
-    """Place cubes in a cluster near center using BFS expansion."""
-    from collections import deque
-    placed: list[Pos] = []
-    visited: Set[Pos] = set()
-    queue = deque([center])
-    visited.add(center)
+    """Place cubes as dispersed squads of ~5 near corner.
 
-    while queue and len(placed) < count:
-        pos = queue.popleft()
-        if grid.in_bounds(pos) and pos not in exclude:
-            placed.append(pos)
-        for neighbor in Grid.adjacent_positions(pos):
-            if neighbor not in visited and grid.in_bounds(neighbor) and neighbor not in exclude:
-                visited.add(neighbor)
-                queue.append(neighbor)
+    Instead of one tight blob, creates groups of 5 cubes spaced ~4 cells apart.
+    This avoids the movement penalty from spawning as a single massive ship.
+    """
+    from collections import deque
+    squad_size = 5
+    num_squads = (count + squad_size - 1) // squad_size
+    placed: list[Pos] = []
+    used: Set[Pos] = set(exclude)
+
+    # Generate squad centers spread around the corner
+    # Direction: toward center of grid from the spawn corner
+    dx = 1 if center[0] < grid.size[0] // 2 else -1
+    dy = 1 if center[1] < grid.size[1] // 2 else -1
+    dz = 1 if center[2] < grid.size[2] // 2 else -1
+    offsets = [
+        (0, 0, 0), (5, 0, 0), (0, 5, 0), (0, 0, 5),
+        (5, 5, 0), (5, 0, 5), (0, 5, 5), (5, 5, 5),
+        (3, 3, 0), (3, 0, 3), (0, 3, 3), (3, 3, 3),
+    ]
+
+    for i in range(min(num_squads, len(offsets))):
+        ox, oy, oz = offsets[i]
+        squad_center = (center[0] + ox * dx, center[1] + oy * dy, center[2] + oz * dz)
+        # Clamp to grid
+        squad_center = (
+            min(max(squad_center[0], 0), grid.size[0] - 1),
+            min(max(squad_center[1], 0), grid.size[1] - 1),
+            min(max(squad_center[2], 0), grid.size[2] - 1),
+        )
+        # BFS to place squad_size cubes around this center
+        remaining = min(squad_size, count - len(placed))
+        queue = deque([squad_center])
+        visited: Set[Pos] = set()
+        visited.add(squad_center)
+        while queue and remaining > 0:
+            pos = queue.popleft()
+            if grid.in_bounds(pos) and pos not in used:
+                placed.append(pos)
+                used.add(pos)
+                remaining -= 1
+            for neighbor in Grid.adjacent_positions(pos):
+                if neighbor not in visited and grid.in_bounds(neighbor):
+                    visited.add(neighbor)
+                    queue.append(neighbor)
 
     return placed[:count]
 

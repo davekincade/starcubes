@@ -12,7 +12,7 @@ Three rules drive everything:
 ## Rules
 
 1. Grid is 3D integers, default 32×32×32. Edges are impassable.
-2. Each player starts with 20 cubes clustered in opposite corners. You don't know the enemy's spawn.
+2. Each player starts with 30 cubes clustered in opposite corners. You don't know the enemy's spawn.
 3. Each turn, every cube moves one space (±x, ±y, ±z) or holds. All moves resolve simultaneously.
 4. Friendly cubes connected face-to-face form a **ship**. Ship size = number of connected cubes.
 5. Each cube can **scan** enemies and hazards within Euclidean distance ≤ `floor(sqrt(ship_size) × 2)`.
